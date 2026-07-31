@@ -5,6 +5,10 @@ import type { TelemetryErrorClass } from "./types.js";
  * leaks the message which could contain sensitive information.
  */
 export function classifyError(error: unknown): TelemetryErrorClass {
+  if (error instanceof Error && error.name === "TruncationError") {
+    return "truncation";
+  }
+
   if (error instanceof Error && error.name === "AbortError") {
     return "aborted";
   }
@@ -14,7 +18,9 @@ export function classifyError(error: unknown): TelemetryErrorClass {
     return "provider_auth";
   }
   if (status === 429) {
-    return "provider_rate_limit";
+    return isQuotaExhaustedMessage(getMessage(error))
+      ? "provider_quota_exhausted"
+      : "provider_rate_limit";
   }
 
   const message = error instanceof Error ? error.message.toLowerCase() : "";
@@ -52,4 +58,23 @@ function extractStatus(error: unknown): number | undefined {
   const raw = candidate.status ?? candidate.statusCode;
 
   return typeof raw === "number" ? raw : undefined;
+}
+
+/**
+ * Distinguishes "slow down" 429s from "you are out of quota" 429s.
+ * Matches the provider phrasings we have seen in the wild (#494's
+ * "The usage limit has been reached" among them). Retrying the former
+ * helps; retrying the latter only burns time.
+ */
+export function isQuotaExhaustedMessage(message: string): boolean {
+  return /usage limit|quota exceeded|quota reached|credit balance|insufficient credit/i.test(
+    message,
+  );
+}
+
+/**
+ * Coerces an unknown error into a string message for pattern matching.
+ */
+function getMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error ?? "");
 }

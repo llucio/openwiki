@@ -84,13 +84,20 @@ import {
   OPENWIKI_VERSION,
   type OpenWikiProvider,
 } from "./constants.js";
-import type { OpenWikiCommand, OpenWikiOutputMode } from "./agent/types.js";
+import type {
+  InterruptedRunError,
+  OpenWikiCommand,
+  OpenWikiOutputMode,
+} from "./agent/types.js";
 import {
   firstRunNoticePending,
   FIRST_RUN_NOTICE_BODY,
   FIRST_RUN_NOTICE_OPT_OUT,
   FIRST_RUN_NOTICE_VERIFY,
 } from "./telemetry/index.js";
+import { installCrashGuard } from "./crash-guard.js";
+
+installCrashGuard();
 
 type RunState =
   | { status: "idle" }
@@ -279,6 +286,7 @@ function App({ command }: AppProps) {
     startupModelId,
   );
   const activeRunId = useRef(0);
+  const activeAbortController = useRef<AbortController | null>(null);
   const sessionThreadId = useRef(createOpenWikiThreadId(runtimeCwd));
   const sessionThreadMode = useRef<OpenWikiRunMode>(runMode);
   const mountedRef = useRef(false);
@@ -449,6 +457,8 @@ function App({ command }: AppProps) {
     sessionThreadId.current = createOpenWikiThreadId(runtimeCwd);
     activeRunCredentialDiagnostics.current = undefined;
     activeRunLog.current = [];
+    activeAbortController.current?.abort();
+    activeAbortController.current = null;
     nextLogId.current = 1;
     nextCompletedRunId.current = 1;
     setCompletedRuns([]);
@@ -548,6 +558,11 @@ function App({ command }: AppProps) {
     const runId = activeRunId.current + 1;
     const runMessage = activeUserMessage;
 
+    // A superseded run is cancelled, not just muted. Before this, the old run kept executing and
+    // writing files alongside its replacement.
+    activeAbortController.current?.abort();
+    activeAbortController.current = new AbortController();
+
     activeRunId.current = runId;
     activeRunCredentialDiagnostics.current = undefined;
     activeRunLog.current = [];
@@ -629,6 +644,7 @@ function App({ command }: AppProps) {
           threadId: sessionThreadId.current,
           userMessage,
           telemetryFile: command.telemetryFile ?? undefined,
+          signal: activeAbortController.current?.signal,
           onEvent: handleRunEvent,
         });
       })
@@ -4126,6 +4142,12 @@ function shouldAutoExitStartupRun(command: CliCommand): boolean {
 async function runPrintCommand(
   command: Extract<CliCommand, { kind: "run" }>,
 ): Promise<void> {
+  const abortController = new AbortController();
+  const onSigint = (): void => {
+    abortController.abort();
+  };
+  process.once("SIGINT", onSigint);
+
   try {
     const output: string[] = [];
 
@@ -4164,6 +4186,7 @@ async function runPrintCommand(
       threadId: createOpenWikiThreadId(runtimeCwd),
       userMessage,
       telemetryFile: command.telemetryFile ?? undefined,
+      signal: abortController.signal,
       onEvent: handlePrintEvent,
     });
 
@@ -4175,11 +4198,26 @@ async function runPrintCommand(
 
     process.exitCode = 0;
   } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      // Only announce saved progress when the run actually stamped one. An
+      // abort before any page changed leaves nothing to resume, so stay quiet
+      // and let the exit code speak.
+      if ((error as InterruptedRunError).openWikiInterruptStamped === true) {
+        process.stderr.write(
+          "Run interrupted. Progress was stamped; the next run picks up from it.\n",
+        );
+      }
+      process.exitCode = 130;
+      return;
+    }
+
     const message = getErrorMessage(error);
     process.stderr.write(`${message}\n`);
     writePrintAuthFix(error, message);
     writePrintErrorDiagnostics(error);
     process.exitCode = 1;
+  } finally {
+    process.removeListener("SIGINT", onSigint);
   }
 }
 
